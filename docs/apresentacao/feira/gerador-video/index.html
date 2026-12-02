@@ -1,0 +1,787 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vídeo da prensa LockMachine</title>
+<link rel="stylesheet" href="fonts.css">
+<style>
+  html, body { margin: 0; background: #06070A; color: #E8EAF0; font-family: Archivo, system-ui, sans-serif; }
+  #quadro { display: block; width: 100%; height: auto; max-height: 100vh; object-fit: contain; margin: 0 auto; background: #000; }
+  #painel { position: fixed; left: 8px; top: 8px; z-index: 2; display: flex; gap: 8px; align-items: center;
+    background: rgba(0, 0, 0, .72); padding: 8px 12px; border-radius: 8px; font: 13px/1.4 'Martian Mono', monospace; }
+  button { font: inherit; padding: 4px 10px; border-radius: 6px; border: 1px solid #444; background: #1b1e27; color: #fff; cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="quadro" width="1920" height="1080"></canvas>
+<div id="painel"><span id="estado">carregando…</span><button id="tocar" type="button">Tocar</button><button id="gerar" type="button">Gerar MP4</button></div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mp4-muxer@5.1.3/build/mp4-muxer.js"></script>
+<script>
+(async function () {
+  const W = 1920, H = 1080, FPS = 30, DURACAO = 72;
+  const saida = document.getElementById('quadro');
+  const ctx = saida.getContext('2d');
+  const estado = (t) => { document.getElementById('estado').textContent = t; };
+
+  /* ======================= Cena 3D (a mesma da prévia da prensa) ======================= */
+  const telaGl = document.createElement('canvas');
+  telaGl.width = W; telaGl.height = H;
+  const renderer = new THREE.WebGLRenderer({ canvas: telaGl, antialias: true, alpha: true, preserveDrawingBuffer: true });
+  renderer.setPixelRatio(1);
+  renderer.setSize(W, H, false);
+  const cena = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(34, W / H, 1, 8000);
+  camera.up.set(0, 0, 1);
+  cena.add(new THREE.HemisphereLight(0xffffff, 0x1a1d27, 0.8));
+  const sol = new THREE.DirectionalLight(0xffffff, 0.9);
+  sol.position.set(180, -260, 360);
+  cena.add(sol);
+  const contra = new THREE.DirectionalLight(0x8c9bff, 0.35);
+  contra.position.set(-240, 220, 160);
+  cena.add(contra);
+  const grade = new THREE.GridHelper(900, 45, 0x2a2e38, 0x161a22);
+  grade.rotation.x = Math.PI / 2;
+  grade.position.z = -0.2;
+  cena.add(grade);
+
+  function corDa(c, ehCaixa) {
+    const [r, g, b] = c;
+    if (ehCaixa && r < 0.25 && g < 0.25 && b < 0.3) return new THREE.Color(0.27, 0.29, 0.35);
+    return new THREE.Color(r, g, b);
+  }
+  function quinas(geo) {
+    const pos = geo.attributes.position.array;
+    const limite = Math.cos(THREE.MathUtils.degToRad(28));
+    const abertas = new Map();
+    const linhas = [];
+    const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+    const chave = (i) => Math.round(pos[i] * 100) + ',' + Math.round(pos[i + 1] * 100) + ',' + Math.round(pos[i + 2] * 100);
+    for (let t = 0; t < pos.length; t += 9) {
+      a.fromArray(pos, t); b.fromArray(pos, t + 3); c.fromArray(pos, t + 6);
+      const normal = new THREE.Vector3().subVectors(c, b).cross(new THREE.Vector3().subVectors(a, b));
+      if (normal.lengthSq() < 1e-12) continue;
+      normal.normalize();
+      const k = [chave(t), chave(t + 3), chave(t + 6)];
+      for (let j = 0; j < 3; j++) {
+        const i0 = t + j * 3, i1 = t + ((j + 1) % 3) * 3;
+        const vizinha = abertas.get(k[(j + 1) % 3] + '|' + k[j]);
+        if (vizinha) {
+          if (normal.dot(vizinha) <= limite) linhas.push(pos[i0], pos[i0 + 1], pos[i0 + 2], pos[i1], pos[i1 + 1], pos[i1 + 2]);
+          abertas.delete(k[(j + 1) % 3] + '|' + k[j]);
+        } else {
+          abertas.set(k[j] + '|' + k[(j + 1) % 3], normal);
+        }
+      }
+    }
+    const resultado = new THREE.BufferGeometry();
+    resultado.setAttribute('position', new THREE.Float32BufferAttribute(linhas, 3));
+    return resultado;
+  }
+
+  const grupos = {}, giro = {}, leds = {}, ledMalha = {};
+  let mecanismo = null, malhaLeitor = null;
+  function grupo(nome) {
+    if (!grupos[nome]) {
+      grupos[nome] = new THREE.Group();
+      cena.add(grupos[nome]);
+      if (mecanismo && mecanismo.giram.includes(nome)) {
+        const pivo = new THREE.Group();
+        pivo.position.fromArray(mecanismo.pivo);
+        grupos[nome].add(pivo);
+        giro[nome] = pivo;
+      }
+    }
+    return giro[nome] || grupos[nome];
+  }
+  function montarPecas(pecas) {
+    pecas.forEach((p) => {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(p.pos, 3));
+      if (mecanismo && mecanismo.giram.includes(p.grupo)) {
+        const [x, y, z] = mecanismo.pivo;
+        geo.translate(-x, -y, -z);
+      }
+      geo.computeVertexNormals();
+      const ehCaixa = p.caixa === true;
+      const cor = corDa(p.cor, ehCaixa);
+      const mat = new THREE.MeshStandardMaterial({
+        color: cor, roughness: ehCaixa ? 0.55 : 0.45, metalness: 0.05, flatShading: true,
+        emissive: p.brilho ? cor : 0x000000, emissiveIntensity: p.brilho ? 0.12 : 0,
+      });
+      const malha = new THREE.Mesh(geo, mat);
+      if (p.led) { mat.userData.cor = cor.clone(); leds[p.led] = mat; ledMalha[p.led] = malha; }
+      if (ehCaixa) malha.add(new THREE.LineSegments(quinas(geo), new THREE.LineBasicMaterial({ color: 0x0b0c10, transparent: true, opacity: 0.55 })));
+      if (p.grupo === 'tampa' && !ehCaixa) malhaLeitor = malha;   // a placa do leitor RFID
+      grupo(p.grupo).add(malha);
+    });
+  }
+  function montarFios(lista) {
+    const geoPonta = new THREE.BoxGeometry(2.5, 2.5, 7);
+    geoPonta.translate(0, 0, 3.5);
+    const matPonta = new THREE.MeshStandardMaterial({ color: 0x15161a, roughness: 0.6 });
+    lista.forEach((f) => {
+      const pts = f.pontos.map((q) => new THREE.Vector3(q[0], q[1], q[2]));
+      const curva = new THREE.CatmullRomCurve3(pts, false, 'centripetal');
+      const malha = new THREE.Mesh(new THREE.TubeGeometry(curva, Math.max(24, pts.length * 14), f.raio, 7, false),
+        new THREE.MeshStandardMaterial({ color: new THREE.Color(f.cor), roughness: 0.42, metalness: 0.02 }));
+      cena.add(malha);
+      if (f.raio <= 1) {
+        [[0, 1], [pts.length - 1, pts.length - 2]].forEach(([i, j]) => {
+          const ponta = new THREE.Mesh(geoPonta, matPonta);
+          ponta.position.copy(pts[i]);
+          ponta.lookAt(pts[j]);
+          cena.add(ponta);
+        });
+      }
+    });
+  }
+  function acender(verde, amarelo, vermelho) {
+    [['verde', verde], ['amarelo', amarelo], ['vermelho', vermelho]].forEach(([nome, aceso]) => {
+      const mat = leds[nome];
+      if (!mat) return;
+      // Acesa: a cor própria vem da emissão, sem estourar para o branco (o verde ficava ciano).
+      mat.color.copy(mat.userData.cor).multiplyScalar(aceso ? 0.55 : 0.38);
+      mat.emissive.copy(mat.userData.cor);
+      mat.emissiveIntensity = aceso ? 0.75 : 0;
+    });
+  }
+
+  /* ---------- Crachás (cartões RFID) ---------- */
+  function texturaCracha(nome, matricula, corFaixa) {
+    const c = document.createElement('canvas');
+    c.width = 860; c.height = 540;
+    const g = c.getContext('2d');
+    g.fillStyle = '#F7F8FB'; g.fillRect(0, 0, 860, 540);
+    g.fillStyle = corFaixa; g.fillRect(0, 0, 860, 120);
+    g.fillStyle = '#FFFFFF'; g.font = '800 46px Archivo'; g.fillText('LOCKMACHINE · CRACHÁ', 44, 78);
+    g.fillStyle = '#11131F'; g.font = '800 74px Archivo'; g.fillText(nome, 44, 270);
+    g.fillStyle = '#4A5163'; g.font = '500 44px Archivo'; g.fillText(matricula, 44, 345);
+    g.font = '500 34px "Martian Mono"'; g.fillStyle = '#7A8194'; g.fillText('RFID 13,56 MHz', 44, 470);
+    g.strokeStyle = corFaixa; g.lineWidth = 10; g.lineCap = 'round';
+    [40, 75, 110].forEach((r) => { g.beginPath(); g.arc(720, 400, r, -0.75, 0.75); g.stroke(); });
+    const t = new THREE.CanvasTexture(c);
+    t.anisotropy = 8;
+    return t;
+  }
+  function cracha(nome, matricula, corFaixa) {
+    const lado = new THREE.MeshStandardMaterial({ color: 0xE9EBF0, roughness: 0.4 });
+    const topo = new THREE.MeshStandardMaterial({ map: texturaCracha(nome, matricula, corFaixa), roughness: 0.35 });
+    const malha = new THREE.Mesh(new THREE.BoxGeometry(86, 54, 0.9), [lado, lado, lado, lado, topo, lado]);
+    malha.visible = false;
+    cena.add(malha);
+    return malha;
+  }
+
+  /* ======================= Carregamento ======================= */
+  estado('carregando o modelo…');
+  const d = await (await fetch('modelo.json')).json();
+  mecanismo = d.mecanismo;
+  montarPecas(d.pecas);
+  montarFios(d.fios);
+  await document.fonts.load('800 52px Archivo');
+  await document.fonts.load('500 30px Archivo');
+  await document.fonts.load('400 22px "Martian Mono"');
+  await document.fonts.ready;
+  const cartaoAna = cracha('Ana Ribeiro', 'OP-1042 · Usinagem', '#FF3D2E');
+  const cartaoBruno = cracha('Bruno Teixeira', 'OP-1077 · Manutenção', '#2F45FF');
+
+  async function imagem(src) {
+    const img = new Image();
+    img.src = src;
+    await img.decode();
+    return img;
+  }
+  const imgIcone = await imagem('icone-lockmachine.svg');
+  const imgLinkWave = await imagem('marca-linkwave.svg');
+  const imgQr = await imagem('qr-app.png');
+  const imgPainel = await imagem('app-painel.png');
+  const imgFuncionario = await imagem('app-funcionario.png');
+
+  /* ---------- Pontos de referência (tirados das próprias peças) ---------- */
+  const caixaDe = (obj) => new THREE.Box3().setFromObject(obj);
+  const tudo = new THREE.Box3();
+  Object.values(grupos).forEach((g) => tudo.union(caixaDe(g)));
+  const centroTudo = tudo.getCenter(new THREE.Vector3());
+  const raioTudo = tudo.getSize(new THREE.Vector3()).length() / 2;
+  const caixaMartelo = caixaDe(grupos.martelo);
+  const pMartelo = caixaMartelo.getCenter(new THREE.Vector3());
+  const caixaTorre = caixaDe(grupos.torre);
+  const pTorre = caixaTorre.getCenter(new THREE.Vector3());
+  const caixaBase = caixaDe(grupos.base);
+  const caixaLeitor = caixaDe(malhaLeitor);
+  const pLeitorPlaca = caixaLeitor.getCenter(new THREE.Vector3());
+  const zMesa = caixaDe(grupos.tampa).max.z;
+  // O posto de leitura gravado na mesa ("APROXIME AQUI") fica em cima da antena do leitor.
+  const pPosto = new THREE.Vector3(pLeitorPlaca.x + 8, pLeitorPlaca.y + 2, zMesa);
+  const pEsp = new THREE.Vector3(caixaBase.min.x + 34, caixaBase.min.y + 3, caixaBase.min.z + 26);   // parede da frente da base
+  const pLuz = {};
+  Object.entries(ledMalha).forEach(([nome, m]) => { pLuz[nome] = caixaDe(m).getCenter(new THREE.Vector3()); });
+
+  /* ======================= Câmera ======================= */
+  // Cada vista enquadra uma caixa do modelo dentro de um retângulo livre da tela (fora da legenda e do painel):
+  // a distância faz a caixa caber, e o deslocamento da imagem (setViewOffset) a centraliza no retângulo.
+  const DIR = new THREE.Vector3(0.62, -0.92, 0.5).normalize();
+  const girar = (v, graus) => v.clone().applyAxisAngle(new THREE.Vector3(0, 0, 1), THREE.MathUtils.degToRad(graus));
+  function cantos(b) {
+    const r = [];
+    [b.min.x, b.max.x].forEach((x) => [b.min.y, b.max.y].forEach((y) => [b.min.z, b.max.z].forEach((z) => r.push(new THREE.Vector3(x, y, z)))));
+    return r;
+  }
+  function extensao(pontos) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    pontos.forEach((v) => {
+      const p = v.clone().project(camera);
+      const x = (p.x + 1) / 2 * W, y = (1 - p.y) / 2 * H;
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+    });
+    return { x0, y0, x1, y1 };
+  }
+  function enquadrar(caixa, dir, [rx0, ry0, rx1, ry1]) {
+    const alvo = caixa.getCenter(new THREE.Vector3());
+    const d = dir.clone().normalize();
+    const pts = cantos(caixa);
+    let dist = caixa.getSize(new THREE.Vector3()).length() * 1.6;
+    let e = null;
+    camera.clearViewOffset();
+    for (let k = 0; k < 8; k++) {
+      camera.position.copy(alvo).addScaledVector(d, dist);
+      camera.lookAt(alvo);
+      camera.far = dist * 12;
+      camera.updateProjectionMatrix();
+      camera.updateMatrixWorld();
+      e = extensao(pts);
+      dist *= Math.max((e.x1 - e.x0) / (rx1 - rx0), (e.y1 - e.y0) / (ry1 - ry0));
+    }
+    return {
+      alvo, dir: d, dist,
+      desloc: ((e.x0 + e.x1) / 2 - (rx0 + rx1) / 2) / W,
+      deslocY: ((e.y0 + e.y1) / 2 - (ry0 + ry1) / 2) / H,
+    };
+  }
+  const caixaUniao = (...nomes) => nomes.reduce((b, n) => (grupos[n] ? b.union(caixaDe(grupos[n])) : b), new THREE.Box3());
+  const caixaPrensa = caixaUniao('base', 'tampa', 'portico', 'cilindro', 'martelo');
+  const caixaFrente = new THREE.Box3(new THREE.Vector3(-62, caixaBase.min.y - 4, 0), new THREE.Vector3(62, pMartelo.y + 12, caixaMartelo.max.z + 8));
+  const caixaMeioPrensa = new THREE.Box3(new THREE.Vector3(caixaPrensa.min.x, -40, zMesa - 6), new THREE.Vector3(caixaPrensa.max.x, 40, caixaPrensa.max.z));
+  const LIVRE = [300, 110, 1620, 850];            // acima da legenda
+  const LIVRE_PAINEL = [70, 120, 1250, 850];      // à esquerda do painel do servidor
+  const larga = (graus, rect = LIVRE) => enquadrar(tudo, girar(DIR, graus), rect);
+  const vTitulo0 = larga(-34, [1000, 90, 1860, 1000]);
+  const vTitulo1 = larga(-22, [1000, 90, 1860, 1000]);
+  const vProblema = larga(-6);
+  const vChamadas = larga(0, [560, 120, 1480, 850]);
+  const vLeitor = enquadrar(caixaFrente, new THREE.Vector3(0.3, -0.85, 0.7), [360, 110, 1560, 850]);
+  const vDecisao = enquadrar(tudo, new THREE.Vector3(0.2, -0.98, 0.32), LIVRE_PAINEL);
+  const vDecisaoPerto = enquadrar(tudo, new THREE.Vector3(0.26, -0.97, 0.3), [40, 110, 1270, 860]);
+  const vMartelo = enquadrar(caixaMeioPrensa, new THREE.Vector3(0.3, -0.96, 0.2), [140, 120, 1250, 850]);
+  const vMeio = larga(10);
+  const vFim0 = larga(-14, [480, 110, 1300, 980]);
+  const vFim1 = larga(14, [480, 110, 1300, 980]);
+
+  // [instante, vista, curva até a próxima] — 'linear' para órbitas contínuas, 'suave' para movimentos.
+  const CHAVES = [
+    [0, vTitulo0, 'linear'], [5.6, vTitulo1, 'suave'], [7.2, vProblema, 'linear'], [13, larga(4), 'suave'],
+    [14.5, vChamadas, 'suave'], [21, vChamadas, 'suave'],
+    [22.8, vLeitor, 'suave'], [24.6, vLeitor, 'suave'],
+    [26.2, vDecisao, 'suave'], [30, vDecisao, 'suave'],
+    [31, vMartelo, 'suave'], [33.6, vMartelo, 'suave'],
+    [35.2, vMeio, 'suave'], [37, vMeio, 'suave'],
+    [38.8, vLeitor, 'suave'], [40.6, vLeitor, 'suave'],
+    [42.2, vDecisao, 'suave'], [51.5, vDecisaoPerto, 'suave'],
+    [52.5, vFim0, 'linear'], [72, vFim1, 'linear'],
+  ];
+  const suave = (u) => u * u * (3 - 2 * u);
+  function posicionarCamera(t) {
+    let i = 0;
+    while (i < CHAVES.length - 2 && t >= CHAVES[i + 1][0]) i++;
+    const [t0, a, curva] = CHAVES[i];
+    const [t1, b] = CHAVES[i + 1];
+    const u0 = Math.min(1, Math.max(0, (t - t0) / (t1 - t0)));
+    const u = curva === 'linear' ? u0 : suave(u0);
+    const alvo = a.alvo.clone().lerp(b.alvo, u);
+    const dir = a.dir.clone().lerp(b.dir, u).normalize();
+    const dist = a.dist + (b.dist - a.dist) * u;
+    const dx = a.desloc + (b.desloc - a.desloc) * u;
+    const dy = a.deslocY + (b.deslocY - a.deslocY) * u;
+    camera.position.copy(alvo).addScaledVector(dir, dist);
+    camera.lookAt(alvo);
+    camera.setViewOffset(W, H, dx * W, dy * H, W, H);
+    camera.far = dist * 12;
+    camera.updateProjectionMatrix();
+    camera.updateMatrixWorld();
+  }
+  function tela(v) {
+    const p = v.clone().project(camera);
+    return { x: (p.x + 1) / 2 * W, y: (1 - p.y) / 2 * H, frente: p.z < 1 };
+  }
+
+  /* ======================= Roteiro ======================= */
+  const entre = (t, a, b) => t >= a && t < b;
+  const prog = (t, a, b) => Math.min(1, Math.max(0, (t - a) / (b - a)));
+  const sai = (u) => 1 - Math.pow(1 - u, 3);
+  // Opacidade de um elemento que aparece em [a, b): sobe em 0,45 s e some em 0,45 s.
+  const surge = (t, a, b, f = 0.45) => Math.min(prog(t, a, a + f), 1 - prog(t, b - f, b));
+
+  const LEGENDAS = [
+    [6, 13, null, 'A NR-12 exige operadores capacitados nas máquinas.', 'Hoje isso costuma ser conferido no papel, e quase nada fica registrado.'],
+    [13, 21, null, 'Projetamos uma prensa em miniatura.', 'Feita para impressão 3D, com leitor RFID, torre de sinalização e martelo movido por servo.'],
+    [21, 24.4, 1, 'O operador aproxima o crachá do leitor.', 'O cartão só diz quem é a pessoa.'],
+    [24.4, 28.9, 2, 'A leitora pergunta ao servidor pela internet.', 'Quem decide é o servidor, consultando o banco de dados.'],
+    [28.9, 35.2, 3, 'Liberado: a torre fica verde e a prensa trabalha.', 'Ana tem todos os treinamentos exigidos em dia.'],
+    [35.2, 40.4, null, 'E se o treinamento estiver vencido?', 'Outro operador aproxima o crachá da mesma máquina.'],
+    [40.4, 45, null, 'O servidor confere tudo de novo, na mesma ordem.', 'A primeira resposta “não” bloqueia e vira o motivo.'],
+    [45, 52.3, null, 'Bloqueado: torre vermelha, a máquina não libera.', 'Sem internet ou sem resposta do servidor, também bloqueia.'],
+    [52.3, 62, null, 'Tudo fica registrado no app LockMachine.', 'O administrador vê cada tentativa e o motivo; o funcionário acompanha os próprios treinamentos.'],
+  ];
+  const CONFERENCIAS = {
+    ana: {
+      inicio: 25.4, fim: 34.6, nome: 'Ana Ribeiro', sub: 'OP-1042 · dados fictícios', resultado: 28.9,
+      itens: [['Cartão cadastrado', true], ['Operador ativo', true], ['Máquina disponível', true], ['Treinamentos exigidos em dia', true]],
+      selo: ['LIBERADO', 'Pode operar a prensa P-01'],
+    },
+    bruno: {
+      inicio: 41.6, fim: 51.6, nome: 'Bruno Teixeira', sub: 'OP-1077 · dados fictícios', resultado: 45,
+      itens: [['Cartão cadastrado', true], ['Operador ativo', true], ['Máquina disponível', true], ['Treinamentos exigidos em dia', false, 'NR-12 vencida']],
+      selo: ['BLOQUEADO', 'Motivo: treinamento vencido'],
+    },
+  };
+  const CALLOUTS = [
+    [14.2, 'Leitor RFID', 'o posto de leitura', () => pPosto],
+    [15.0, 'Martelo', 'movido por um servo', () => pMartelo],
+    [15.8, 'Torre de sinalização', 'verde, amarelo e vermelho', () => pLuz.amarelo || pTorre],
+    [16.6, 'ESP32', 'dentro da base, com Wi-Fi', () => pEsp],
+  ];
+
+  // Posição do cartão: chega numa curva até o posto, flutua e vai embora.
+  function moverCartao(malha, t, chega, fica, vai, lado) {
+    if (t < chega || t > vai + 2.2) { malha.visible = false; return; }
+    malha.visible = true;
+    const fim = pPosto.clone().add(new THREE.Vector3(0, 0, 7));
+    const longe = pPosto.clone().add(new THREE.Vector3(lado * 170, -300, 150));
+    const meio = pPosto.clone().add(new THREE.Vector3(lado * 60, -130, 110));
+    let p, inclina;
+    if (t < fica) {
+      const u = sai(prog(t, chega, fica));
+      const a = longe.clone().lerp(meio, u), b = meio.clone().lerp(fim, u);
+      p = a.lerp(b, u);
+      inclina = 1 - u;
+    } else if (t < vai) {
+      p = fim.clone().add(new THREE.Vector3(0, 0, 1.2 * Math.sin((t - fica) * 3)));
+      inclina = 0;
+    } else {
+      const u = suave(prog(t, vai, vai + 2.2));
+      p = fim.clone().lerp(longe.clone().add(new THREE.Vector3(-lado * 300, 0, 0)), u);
+      inclina = u;
+    }
+    malha.position.copy(p);
+    malha.rotation.set(0.55 * inclina, -0.25 * inclina * lado, 0.35 * inclina * lado);
+  }
+
+  function estadoDaPrensa(t) {
+    // Torre: amarelo esperando; verde liberado; vermelho bloqueado.
+    if (entre(t, 28.9, 34.6)) acender(true, false, false);
+    else if (entre(t, 45, 50.6)) acender(false, false, true);
+    else acender(false, true, false);
+    // Martelo: desce e sobe uma vez depois do "liberado" (mesmo ciclo do sketch do ESP32).
+    let angulo = 90;
+    if (entre(t, 30.4, 31.4)) angulo = 90 - 180 * suave(prog(t, 30.4, 31.4));
+    else if (entre(t, 31.4, 31.9)) angulo = -90;
+    else if (entre(t, 31.9, 32.9)) angulo = -90 + 180 * suave(prog(t, 31.9, 32.9));
+    const rad = THREE.MathUtils.degToRad(angulo);
+    const desce = mecanismo.manivela * (Math.sin(rad) - 1);
+    mecanismo.descem.forEach((n) => { if (grupos[n]) grupos[n].position.z = desce; });
+    Object.values(giro).forEach((pivo) => { pivo.rotation.x = rad - Math.PI / 2; });
+    moverCartao(cartaoAna, t, 21.2, 24.2, 33.8, 1);
+    moverCartao(cartaoBruno, t, 37.4, 40.4, 49.6, -1);
+  }
+
+  /* ======================= Desenho 2D por cima ======================= */
+  function retangulo(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+  function quebrar(texto, fonte, largura) {
+    ctx.font = fonte;
+    const palavras = texto.split(' ');
+    const linhas = [];
+    let linha = '';
+    palavras.forEach((p) => {
+      const teste = linha ? linha + ' ' + p : p;
+      if (ctx.measureText(teste).width > largura && linha) { linhas.push(linha); linha = p; } else linha = teste;
+    });
+    if (linha) linhas.push(linha);
+    return linhas;
+  }
+  function marcaLockMachine(x, y, tam, alpha = 1) {
+    ctx.globalAlpha = alpha;
+    ctx.drawImage(imgIcone, x, y, tam, tam);
+    ctx.fillStyle = '#F4F5F8';
+    ctx.font = `800 ${Math.round(tam * 0.62)}px Archivo`;
+    ctx.textBaseline = 'middle';
+    ctx.fillText('LockMachine', x + tam * 1.25, y + tam / 2 + 2);
+    ctx.textBaseline = 'alphabetic';
+    ctx.globalAlpha = 1;
+  }
+  function pilula(texto, x, y, alinhar, cor, fundo, alpha = 1) {
+    ctx.globalAlpha = alpha;
+    ctx.font = '500 22px "Martian Mono"';
+    const w = ctx.measureText(texto).width + 40;
+    const x0 = alinhar === 'direita' ? x - w : x;
+    retangulo(x0, y, w, 48, 24);
+    ctx.fillStyle = fundo; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.14)'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = cor; ctx.textBaseline = 'middle';
+    ctx.fillText(texto, x0 + 20, y + 25);
+    ctx.textBaseline = 'alphabetic';
+    ctx.globalAlpha = 1;
+  }
+  function legenda(t) {
+    const l = LEGENDAS.find(([a, b]) => entre(t, a, b));
+    if (!l) return;
+    const [a, b, passo, titulo, sub] = l;
+    const alpha = surge(t, a, b, 0.4);
+    const largura = 1560, x = (W - largura) / 2;
+    const recuo = passo ? 96 : 0;
+    const lt = quebrar(titulo, '800 50px Archivo', largura - 96 - recuo);
+    const ls = quebrar(sub, '500 31px Archivo', largura - 96 - recuo);
+    const h = 52 + lt.length * 60 + ls.length * 42 + 8;
+    const y = H - 44 - h + (1 - sai(prog(t, a, a + 0.4))) * 18;
+    ctx.globalAlpha = alpha;
+    retangulo(x, y, largura, h, 24);
+    ctx.fillStyle = 'rgba(8,10,16,0.86)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.10)'; ctx.lineWidth = 1.5; ctx.stroke();
+    if (passo) {
+      ctx.beginPath(); ctx.arc(x + 48 + 30, y + 30 + 46, 30, 0, Math.PI * 2);
+      ctx.fillStyle = '#FF3D2E'; ctx.fill();
+      ctx.fillStyle = '#FFFFFF'; ctx.font = '800 36px Archivo'; ctx.textAlign = 'center';
+      ctx.fillText(String(passo), x + 48 + 30, y + 30 + 59);
+      ctx.textAlign = 'left';
+    }
+    let yy = y + 30 + 46;
+    ctx.fillStyle = '#F4F5F8'; ctx.font = '800 50px Archivo';
+    lt.forEach((s) => { ctx.fillText(s, x + 48 + recuo, yy); yy += 60; });
+    ctx.fillStyle = '#B9C0CF'; ctx.font = '500 31px Archivo';
+    ls.forEach((s) => { ctx.fillText(s, x + 48 + recuo, yy - 6); yy += 42; });
+    ctx.globalAlpha = 1;
+  }
+  function brilhoTorre() {
+    const cores = { verde: '34,208,123', amarelo: '255,186,40', vermelho: '255,61,46' };
+    ctx.globalCompositeOperation = 'lighter';
+    Object.entries(leds).forEach(([nome, mat]) => {
+      if (mat.emissiveIntensity < 0.5 || !pLuz[nome]) return;
+      const c = tela(pLuz[nome]);
+      const borda = tela(pLuz[nome].clone().add(new THREE.Vector3(60, 0, 0)));
+      const r = Math.max(60, Math.hypot(borda.x - c.x, borda.y - c.y) * 1.6);
+      const g = ctx.createRadialGradient(c.x, c.y, 0, c.x, c.y, r);
+      g.addColorStop(0, `rgba(${cores[nome]},0.55)`);
+      g.addColorStop(1, `rgba(${cores[nome]},0)`);
+      ctx.fillStyle = g;
+      ctx.fillRect(c.x - r, c.y - r, r * 2, r * 2);
+    });
+    ctx.globalCompositeOperation = 'source-over';
+  }
+  function ondasLeitura(t, a) {
+    if (!entre(t, a, a + 1.6)) return;
+    const c = tela(pPosto);
+    for (let k = 0; k < 3; k++) {
+      const u = (prog(t, a, a + 1.6) * 1.6 + k * 0.33) % 1;
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, 40 + u * 170, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(47,69,255,${(1 - u) * 0.85})`;
+      ctx.lineWidth = 6;
+      ctx.stroke();
+    }
+  }
+  function som(t, a, dur, cor) {
+    if (!entre(t, a, a + dur)) return;
+    const c = tela(pLuz.vermelho || pTorre);
+    const u = prog(t, a, a + dur);
+    ctx.strokeStyle = cor; ctx.lineWidth = 6; ctx.lineCap = 'round';
+    for (let k = 0; k < 3; k++) {
+      ctx.globalAlpha = Math.max(0, 1 - Math.abs(u * 3 - k - 0.5));
+      ctx.beginPath(); ctx.arc(c.x + 60, c.y, 30 + k * 26, -0.7, 0.7); ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+  // Rótulos: os da esquerda numa coluna (sem se sobrepor), os da direita ao lado do ponto; nunca na legenda.
+  function posicoesDasChamadas() {
+    const itens = CALLOUTS.map(([inicio, titulo, sub, ponto]) => ({ inicio, titulo, sub, p: tela(ponto()) }));
+    const esquerda = itens.filter((i) => i.p.x < W * 0.6).sort((a, b) => a.p.y - b.p.y);
+    const direita = itens.filter((i) => i.p.x >= W * 0.6);
+    let y = 150;
+    esquerda.forEach((i) => { i.lx = 70; i.ly = Math.max(y, Math.min(i.p.y, 790)); y = i.ly + 116; });
+    for (let k = esquerda.length - 1, teto = 790; k >= 0; k--) { esquerda[k].ly = Math.min(esquerda[k].ly, teto); teto = esquerda[k].ly - 116; }
+    direita.forEach((i) => { i.lx = Math.min(i.p.x + 110, W - 400); i.ly = Math.max(150, Math.min(i.p.y, 790)); });
+    return itens;
+  }
+  function chamadas(t) {
+    if (!entre(t, 14, 21)) return;
+    posicoesDasChamadas().forEach(({ inicio, titulo, sub, p, lx, ly }) => {
+      const alpha = surge(t, inicio, 21, 0.5);
+      if (alpha <= 0) return;
+      const dx = lx < p.x ? -1 : 1;
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = '#FFD23F'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(lx + (dx < 0 ? 340 : 0), ly); ctx.stroke();
+      ctx.beginPath(); ctx.arc(p.x, p.y, 10, 0, Math.PI * 2); ctx.fillStyle = '#FFD23F'; ctx.fill();
+      ctx.beginPath(); ctx.arc(p.x, p.y, 18, 0, Math.PI * 2); ctx.strokeStyle = 'rgba(255,210,63,0.5)'; ctx.stroke();
+      retangulo(lx, ly - 46, 340, 92, 16);
+      ctx.fillStyle = 'rgba(8,10,16,0.9)'; ctx.fill();
+      ctx.strokeStyle = 'rgba(255,210,63,0.6)'; ctx.lineWidth = 2; ctx.stroke();
+      ctx.fillStyle = '#F4F5F8'; ctx.font = '800 32px Archivo'; ctx.fillText(titulo, lx + 22, ly - 6);
+      ctx.fillStyle = '#B9C0CF'; ctx.font = '500 24px Archivo'; ctx.fillText(sub, lx + 22, ly + 28);
+      ctx.globalAlpha = 1;
+    });
+  }
+  function simbolo(ok, x, y, r) {
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fillStyle = ok ? '#22D07B' : '#FF3D2E'; ctx.fill();
+    ctx.strokeStyle = ok ? '#06301C' : '#FFFFFF'; ctx.lineWidth = 6; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.beginPath();
+    if (ok) { ctx.moveTo(x - r * 0.42, y + r * 0.02); ctx.lineTo(x - r * 0.1, y + r * 0.34); ctx.lineTo(x + r * 0.45, y - r * 0.3); }
+    else { ctx.moveTo(x - r * 0.34, y - r * 0.34); ctx.lineTo(x + r * 0.34, y + r * 0.34); ctx.moveTo(x + r * 0.34, y - r * 0.34); ctx.lineTo(x - r * 0.34, y + r * 0.34); }
+    ctx.stroke();
+  }
+  function conferencia(t, c) {
+    if (!entre(t, c.inicio, c.fim)) return;
+    const alpha = surge(t, c.inicio, c.fim, 0.45);
+    const x = 1296, y = 112, w = 576, h = 740;
+    const desliza = (1 - sai(prog(t, c.inicio, c.inicio + 0.45))) * 40;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(desliza, 0);
+    retangulo(x, y, w, h, 26);
+    ctx.fillStyle = 'rgba(8,10,16,0.9)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = '#8F97AA'; ctx.font = '500 22px "Martian Mono"'; ctx.fillText('O SERVIDOR CONFERE', x + 36, y + 58);
+    ctx.fillStyle = '#F4F5F8'; ctx.font = '800 44px Archivo'; ctx.fillText(c.nome, x + 36, y + 118);
+    ctx.fillStyle = '#8F97AA'; ctx.font = '500 25px Archivo'; ctx.fillText(c.sub, x + 36, y + 156);
+    c.itens.forEach(([rotulo, ok, detalhe], i) => {
+      const a = c.inicio + 0.5 + i * 0.7;
+      const u = prog(t, a, a + 0.35);
+      if (u <= 0) return;
+      const yy = y + 222 + i * 84;
+      ctx.globalAlpha = alpha * u;
+      simbolo(ok, x + 64, yy, 24);
+      ctx.fillStyle = '#F4F5F8'; ctx.font = '600 31px Archivo'; ctx.fillText(rotulo, x + 106, yy + (detalhe ? -2 : 11));
+      if (detalhe) { ctx.fillStyle = '#FF7A6E'; ctx.font = '600 25px Archivo'; ctx.fillText(detalhe, x + 106, yy + 32); }
+    });
+    const ur = prog(t, c.resultado, c.resultado + 0.3);
+    if (ur > 0) {
+      const libera = c.selo[0] === 'LIBERADO';
+      const escala = 0.9 + 0.1 * sai(ur);
+      ctx.globalAlpha = alpha * ur;
+      ctx.save();
+      ctx.translate(x + w / 2, y + h - 92);
+      ctx.scale(escala, escala);
+      retangulo(-w / 2 + 30, -62, w - 60, 124, 20);
+      ctx.fillStyle = libera ? '#22D07B' : '#FF3D2E'; ctx.fill();
+      ctx.textAlign = 'center';
+      ctx.fillStyle = libera ? '#06301C' : '#FFFFFF'; ctx.font = '800 52px Archivo'; ctx.fillText(c.selo[0], 0, 4);
+      ctx.font = '600 25px Archivo'; ctx.fillText(c.selo[1], 0, 44);
+      ctx.textAlign = 'left';
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+  function cabecalho(t) {
+    const alpha = Math.min(surge(t, 6, 52.6, 0.6), 1);
+    if (alpha <= 0) return;
+    marcaLockMachine(56, 44, 58, alpha);
+    pilula('SIMULAÇÃO DO PROJETO 3D', W - 56, 50, 'direita', '#FFD23F', 'rgba(8,10,16,0.82)', alpha);
+  }
+  function abertura(t) {
+    if (t >= 6.4) return;
+    const alpha = 1 - prog(t, 5.6, 6.4);
+    const g = ctx.createLinearGradient(0, 0, W * 0.75, 0);
+    g.addColorStop(0, 'rgba(6,7,10,0.92)'); g.addColorStop(0.6, 'rgba(6,7,10,0.55)'); g.addColorStop(1, 'rgba(6,7,10,0)');
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    const s = (a) => alpha * sai(prog(t, a, a + 0.7));
+    ctx.globalAlpha = s(0.5);
+    ctx.drawImage(imgIcone, 140, 300, 128, 128);
+    ctx.fillStyle = '#F4F5F8'; ctx.font = '800 124px Archivo'; ctx.fillText('LockMachine', 300, 408);
+    ctx.globalAlpha = s(1.1);
+    ctx.fillStyle = '#E8EAF0'; ctx.font = '600 50px Archivo';
+    ctx.fillText('Só opera a máquina quem tem', 144, 528);
+    ctx.fillText('o treinamento em dia.', 144, 592);
+    ctx.globalAlpha = s(1.7);
+    ctx.drawImage(imgLinkWave, 144, 680, 60, 60);
+    ctx.fillStyle = '#E8EAF0'; ctx.font = '700 32px Archivo';
+    ctx.fillText('Equipe LinkWave · SENAI Mococa', 224, 706);
+    ctx.fillStyle = '#B9C0CF'; ctx.font = '500 27px Archivo';
+    ctx.fillText('Técnico em Desenvolvimento de Sistemas', 224, 744);
+    ctx.globalAlpha = 1;
+    pilula('MVP EM DESENVOLVIMENTO', 144, 806, 'esquerda', '#FFD23F', 'rgba(255,210,63,0.12)', s(2.2));
+  }
+  function telasDoApp(t) {
+    if (!entre(t, 52.3, 62.4)) return;
+    const alpha = surge(t, 52.3, 62.4, 0.7);
+    ctx.globalAlpha = alpha * 0.88;
+    ctx.fillStyle = '#06070A'; ctx.fillRect(0, 0, W, H);
+    // Painel do administrador num monitor, com zoom bem lento.
+    const z = 1 + 0.035 * prog(t, 52.3, 62.4);
+    const pw = 1140 * z, ph = pw * imgPainel.height / imgPainel.width;
+    const px = 96, py = 110 + (1 - sai(prog(t, 52.3, 53.2))) * 30;
+    ctx.globalAlpha = alpha;
+    retangulo(px - 14, py - 14, pw + 28, ph + 28, 22);
+    ctx.fillStyle = '#1A1D27'; ctx.fill();
+    ctx.save(); retangulo(px, py, pw, ph, 10); ctx.clip();
+    ctx.drawImage(imgPainel, px, py, pw, ph);
+    ctx.restore();
+    // Destaque nas últimas tentativas (Ana liberada, Bruno bloqueado).
+    const k = pw / imgPainel.width;
+    const ad = surge(t, 54, 62.4, 0.5);
+    ctx.globalAlpha = alpha * ad;
+    retangulo(px + 298 * k, py + 527 * k, 536 * k, 372 * k - 6, 18);
+    ctx.strokeStyle = '#FFD23F'; ctx.lineWidth = 6; ctx.stroke();
+    ctx.globalAlpha = alpha;
+    pilula('APP DO ADMINISTRADOR', px, py - 74, 'esquerda', '#F4F5F8', 'rgba(8,10,16,0.9)', alpha);
+    // Celular do funcionário.
+    const ch = 700, cw = ch * imgFuncionario.width / imgFuncionario.height;
+    const cx = 1392, cyy = 108 + (1 - sai(prog(t, 53, 53.9))) * 40;
+    ctx.globalAlpha = alpha * sai(prog(t, 53, 53.9));
+    retangulo(cx - 16, cyy - 16, cw + 32, ch + 32, 46);
+    ctx.fillStyle = '#1A1D27'; ctx.fill();
+    ctx.save(); retangulo(cx, cyy, cw, ch, 32); ctx.clip();
+    ctx.drawImage(imgFuncionario, cx, cyy, cw, ch);
+    ctx.restore();
+    pilula('APP DO FUNCIONÁRIO', cx + cw + 16, cyy - 74, 'direita', '#F4F5F8', 'rgba(8,10,16,0.9)', alpha * sai(prog(t, 53, 53.9)));
+    ctx.globalAlpha = 1;
+  }
+  function fechamento(t) {
+    if (t < 62) return;
+    const alpha = sai(prog(t, 62, 63));
+    ctx.globalAlpha = alpha * 0.86;
+    ctx.fillStyle = '#06070A'; ctx.fillRect(0, 0, W, H);
+    const s = (a) => alpha * sai(prog(t, a, a + 0.7));
+    ctx.globalAlpha = s(62.3);
+    marcaLockMachine(140, 150, 72);
+    ctx.globalAlpha = s(62.6);
+    ctx.fillStyle = '#F4F5F8'; ctx.font = '800 88px Archivo';
+    ctx.fillText('Sem capacitação válida,', 136, 400);
+    ctx.fillStyle = '#FF3D2E'; ctx.fillText('sem acesso.', 136, 504);
+    ctx.globalAlpha = s(63.4);
+    ctx.fillStyle = '#FFD23F'; ctx.font = '700 44px Archivo';
+    ctx.fillText('Agora veja a leitora de verdade', 140, 640);
+    ctx.fillText('funcionando aqui na mesa.', 140, 696);
+    ctx.globalAlpha = s(64);
+    ctx.drawImage(imgLinkWave, 140, 790, 48, 48);
+    ctx.fillStyle = '#B9C0CF'; ctx.font = '500 30px Archivo';
+    ctx.fillText('Equipe LinkWave · SENAI Mococa', 206, 825);
+    // QR do app
+    ctx.globalAlpha = s(63.8);
+    retangulo(1330, 180, 460, 620, 30);
+    ctx.fillStyle = '#F7F8FB'; ctx.fill();
+    ctx.drawImage(imgQr, 1380, 230, 360, 360);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#11131F'; ctx.font = '800 40px Archivo'; ctx.fillText('Baixe o app', 1560, 660);
+    ctx.fillStyle = '#4A5163'; ctx.font = '500 28px Archivo'; ctx.fillText('somoslinkwave.com.br', 1560, 712);
+    ctx.font = '500 23px Archivo'; ctx.fillText('Android · aponte a câmera do celular', 1560, 756);
+    ctx.textAlign = 'left';
+    ctx.globalAlpha = s(64.6) * 0.9;
+    ctx.fillStyle = '#8F97AA'; ctx.font = '500 22px Archivo';
+    ctx.fillText('Protótipo acadêmico, MVP em desenvolvimento. Não substitui a NR-12, a análise de risco, as proteções físicas nem os intertravamentos. Nomes fictícios.', 140, 1010);
+    ctx.globalAlpha = 1;
+  }
+
+  function desenhar(t) {
+    estadoDaPrensa(t);
+    posicionarCamera(t);
+    renderer.render(cena, camera);
+    const fundo = ctx.createRadialGradient(W * 0.45, H * 0.42, 80, W * 0.5, H * 0.5, W * 0.75);
+    fundo.addColorStop(0, '#161A26'); fundo.addColorStop(1, '#06070A');
+    ctx.fillStyle = fundo; ctx.fillRect(0, 0, W, H);
+    ctx.drawImage(telaGl, 0, 0);
+    brilhoTorre();
+    ondasLeitura(t, 24.2);
+    ondasLeitura(t, 40.4);
+    som(t, 28.9, 0.6, 'rgba(34,208,123,0.9)');
+    som(t, 45, 1.2, 'rgba(255,61,46,0.9)');
+    chamadas(t);
+    conferencia(t, CONFERENCIAS.ana);
+    conferencia(t, CONFERENCIAS.bruno);
+    abertura(t);
+    cabecalho(t);
+    telasDoApp(t);
+    legenda(t);
+    fechamento(t);
+    const preto = Math.max(1 - prog(t, 0, 0.8), prog(t, DURACAO - 0.8, DURACAO));
+    if (preto > 0) { ctx.fillStyle = `rgba(0,0,0,${preto})`; ctx.fillRect(0, 0, W, H); }
+  }
+
+  /* ======================= Controles: quadro avulso, tocar e gerar ======================= */
+  window.desenharEm = (t) => desenhar(t);
+  const parametros = new URLSearchParams(location.search);
+  desenhar(parametros.has('t') ? parseFloat(parametros.get('t')) : 0.01);
+  estado(`pronto · ${DURACAO} s · ${W}×${H} · ${FPS} fps`);
+
+  let tocando = false;
+  document.getElementById('tocar').addEventListener('click', () => {
+    if (tocando) return;
+    tocando = true;
+    const inicio = performance.now();
+    (function passo(agora) {
+      const t = (agora - inicio) / 1000;
+      desenhar(Math.min(t, DURACAO));
+      if (t < DURACAO && tocando) requestAnimationFrame(passo); else tocando = false;
+    })(inicio);
+  });
+
+  async function escolherCodec() {
+    const opcoes = [['avc1.640028', 'avc'], ['avc1.4d0028', 'avc'], ['avc1.42e028', 'avc'], ['vp09.00.40.08', 'vp9']];
+    for (const [codec, mux] of opcoes) {
+      const r = await VideoEncoder.isConfigSupported({ codec, width: W, height: H, bitrate: 5_000_000, framerate: FPS });
+      if (r.supported) return [codec, mux];
+    }
+    throw new Error('nenhum codificador de vídeo disponível');
+  }
+  window.gerarVideo = async function (nome = 'LockMachine-demonstracao.mp4') {
+    tocando = false;
+    const [codec, mux] = await escolherCodec();
+    const muxer = new Mp4Muxer.Muxer({
+      target: new Mp4Muxer.ArrayBufferTarget(),
+      video: { codec: mux, width: W, height: H, frameRate: FPS },
+      fastStart: 'in-memory',
+    });
+    let falha = null;
+    const enc = new VideoEncoder({ output: (pedaco, meta) => muxer.addVideoChunk(pedaco, meta), error: (e) => { falha = e; } });
+    enc.configure(Object.assign({ codec, width: W, height: H, bitrate: 5_000_000, framerate: FPS, latencyMode: 'quality' },
+      mux === 'avc' ? { avc: { format: 'avc' } } : {}));
+    const total = Math.round(DURACAO * FPS);
+    const comeco = performance.now();
+    for (let i = 0; i < total; i++) {
+      if (falha) throw falha;
+      desenhar(i / FPS);
+      const quadro = new VideoFrame(saida, { timestamp: Math.round(i * 1e6 / FPS), duration: Math.round(1e6 / FPS) });
+      enc.encode(quadro, { keyFrame: i % (FPS * 2) === 0 });
+      quadro.close();
+      while (enc.encodeQueueSize > 6) await new Promise((r) => setTimeout(r, 2));
+      if (i % 15 === 0) { estado(`codificando ${i}/${total} (${codec})`); await new Promise((r) => setTimeout(r, 0)); }
+    }
+    await enc.flush();
+    muxer.finalize();
+    const dados = new Uint8Array(muxer.target.buffer);
+    const PARTE = 4 * 1024 * 1024;
+    for (let p = 0, n = 0; p < dados.length; p += PARTE, n++) {
+      estado(`enviando ${Math.round(p / dados.length * 100)}%`);
+      const r = await fetch(`salvar?parte=${n}&nome=${encodeURIComponent(nome)}`, { method: 'POST', body: dados.slice(p, p + PARTE) });
+      if (!r.ok) throw new Error('falha ao salvar a parte ' + n);
+    }
+    const segundos = ((performance.now() - comeco) / 1000).toFixed(0);
+    const resumo = { nome, codec, bytes: dados.length, quadros: total, segundos };
+    estado(`pronto: ${nome} · ${(dados.length / 1048576).toFixed(1)} MB · ${codec} · ${segundos} s`);
+    window.resultadoVideo = resumo;
+    return resumo;
+  };
+  document.getElementById('gerar').addEventListener('click', () => { window.gerarVideo().catch((e) => estado('erro: ' + e.message)); });
+})().catch((e) => { document.getElementById('estado').textContent = 'erro: ' + e.message; console.error(e); });
+</script>
+</body>
+</html>

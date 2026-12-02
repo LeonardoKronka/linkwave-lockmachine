@@ -43,7 +43,11 @@ Em 27/11: APK publicado (PWABuilder, Trusted Web Activity). Pacote `br.com.somos
 O=LinkWave, C=BR, SHA-256 `7F:65:0E:E6:43:08:D4:E4:FF:4F:4D:E3:49:6F:2F:1D:DA:64:E9:7B:3B:AC:F0:CC:70:D8:D0:BA:41:7A:6B:63`.
 `downloads/lockmachine.apk` e `.well-known/assetlinks.json` estão no servidor (644) e o Digital Asset Links do Google
 responde `"linked": true`. O zip do PWABuilder (chave `signing.keystore` + senhas) ficou com o usuário, fora do projeto.
-No mesmo dia: `www` redireciona para o domínio sem `www` (menos `/.well-known/`), o site passou a dizer "oito tabelas"
+Em 02/12 (apresentação em formato de feira, 15:30–17:30): a prensa impressa não ficou pronta, então a mesa mostra a
+leitora aberta (ESP32 + RFID + LEDs + servo) e um vídeo de 72 s no tablet, gerado a partir do modelo 3D
+(`docs/apresentacao/feira/LockMachine-demonstracao.mp4`, gerador em `feira/gerador-video/`); roteiro da mesa em
+`docs/apresentacao/feira/ROTEIRO_FEIRA.md`.
+No mesmo dia 27/11: `www` redireciona para o domínio sem `www` (menos `/.well-known/`), o site passou a dizer "oito tabelas"
 (com `dispositivos`), o andamento mostra Publicação "No ar", APK "Disponível" e leitora "Em bancada", e a bancada
 lista módulo de 4 relés, torre de sinalização e prensa em miniatura (servo).
 

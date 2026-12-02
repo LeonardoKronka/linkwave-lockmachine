@@ -28,3 +28,6 @@ desktop.ini
 
 # Token da leitora e senha do Wi-Fi do firmware (cada um cria o seu a partir de segredos.exemplo.h)
 firmware/lockmachine_esp32/segredos.h
+
+# Saída do gerador do vídeo da feira (o MP4 final fica em docs/apresentacao/feira/)
+docs/apresentacao/feira/gerador-video/saida/
